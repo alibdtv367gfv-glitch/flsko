@@ -21,6 +21,7 @@
 | 3 Expo Dev Build / ONNX | **Documented only** | Requires leaving Expo Go; JNI draft not shipped |
 | 4 Git + docs sync | **Ongoing** | This file + README |
 | 5 Semantic identity | **Implemented** | `flsko-identity.ts` — name Flsko/فلسقوا, creator علي يوسف |
+| 6 Agent tasks + consent browsing | **Implemented (server package)** | `server/agent/` — loop, tools, consent store; Worker wiring pending — see `docs/agent-tasks.md` |
 
 ## Identity (Phase 5)
 
@@ -30,6 +31,26 @@ System prompt (injected every chat turn) enforces:
 - Creator: **Ali Youssef / علي يوسف**  
 - Never claim to be ChatGPT/Claude/Llama/etc.  
 - Semantic answers to “who made you?” via LLM context, not keyword if/else  
+
+## Agent tasks (Phase 6)
+
+`server/agent/` turns Flsko from a one-shot answerer into a multi-step agent:
+
+- `runner.ts` — plan → tool → result loop (JSON tool-call protocol, max 8 steps,
+  25s per step, 120s overall), with one repair attempt for invalid model replies.
+- `tools.ts` — `web_search` (no consent; existing research path / Arabic Wikipedia)
+  and `web_fetch` (consent required; SSRF-safe: scheme + hostname + DNS checks,
+  max 3 redirects, 10s timeout, 200KB cap, no auth headers).
+- `consent.ts` — default-DENY store: pending requests (10 min expiry),
+  approve-once / approve-domain / deny / revoke. In-memory now, D1 later.
+- tRPC: `agent.tasks.run/get/approveConsent/denyConsent/cancel/listConsents/revokeConsent`
+  in `server/routers.ts` (protected + rate-limited, existing procedures untouched).
+
+Production is the Cloudflare Worker, so the Worker wiring is a follow-up:
+port the (Worker-portable) modules, add D1 tables, add `agent.tasks.*` branches
+in `cloudflare/worker.ts`, and execute the loop stepwise across polls
+(a Worker request cannot hold a 120s synchronous loop). Full steps in
+`docs/agent-tasks.md`.
 
 ## Circuit breaker
 
