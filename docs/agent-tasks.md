@@ -1,7 +1,8 @@
 # مهام الوكيل والتصفح بموافقة (Agent Tasks)
 
-> المرحلة 6 في `docs/ARCHITECTURE.md`. منفذة في حزمة الخادم (`server/agent/`)،
-> وربط Worker الإنتاج خطوة لاحقة موضحة في الأسفل.
+> المرحلة 6 في `docs/ARCHITECTURE.md`. منفذة في حزمة الخادم (`server/agent/`)
+> وفي Worker الإنتاج (`cloudflare/agent/` + فروع `agent.tasks.*` في
+> `cloudflare/worker.ts`) — فرع `agent/worker-wiring`.
 
 ## الفكرة
 
@@ -16,7 +17,9 @@
    (الحالة `running`) ثم يشغّل الحلقة في الخلفية؛ يرجع `taskId` فورًا
    ويتابع العميل الحالة عبر `agent.tasks.get`.
 2. في كل خطوة يطلب المخطط (النموذج المُدار عبر `invokeLLM` مع `responseFormat`
-   `json_object` وخلف قاطع الدائرة `managed-fallback`) ردًا بصيغة JSON فقط:
+   `json_object` وخلف قاطع الدائرة `managed-fallback` على الخادم؛ وعلى الـ Worker
+   مخطط OpenRouter بوضع JSON مع احتياط Gemini بوضع JSON في
+   `cloudflare/agent/planner.ts`) ردًا بصيغة JSON فقط:
    - `{"tool": "web_search", "args": {"query": "..."}}` لتنفيذ خطوة، أو
    - `{"final": "..."}` لإنهاء المهمة بخلاصة.
 3. تُتحقق كل استدعاء أداة بـ zod (الاسم والوسائط). الرد غير الصالح يُعاد
@@ -25,6 +28,12 @@
 4. بعد كل أداة تُضاف نتيجتها إلى المحادثة وتُسجل الخطوة (الأداة، ملخص
    الوسائط، ملخص النتيجة، الزمن، النجاح/الفشل) في سجل المهمة.
 5. الإلغاء يُحترم بين الخطوات: `agent.tasks.cancel` يوقف الحلقة.
+6. التنفيذ التدريجي على الـ Worker: استدعاء واحد يقدّم خطوة واحدة كحد أقصى
+   (`maxIterations: 1` في `runAgentLoop` / `resumeTask`)، وتُحفظ حالة المهمة
+   في D1 بعد كل خطوة. المهلة الإجمالية محفوظة في `deadlineAt` داخل سجل
+   المهمة فلا تُصفَّر مع كل استطلاع، وتُجدَّد عند الاستئناف بعد الموافقة.
+   و`claimForStep` (مقارنة-وتبديل على رمز عشوائي) يمنع استطلاعين متزامنين
+   من تنفيذ الخطوة نفسها مرتين؛ واستهلاك موافقة «مرة واحدة» ذري في D1.
 
 ### الحدود
 
@@ -51,9 +60,13 @@
 - `agent.tasks.listConsents` يعرض المعلقة والنطاقات المعتمدة والمرفوضة،
   و`agent.tasks.revokeConsent` يسحب نطاقًا من قائمة السماح.
 
-التخزين خلف واجهة `ConsentStore`؛ التنفيذ الحالي في الذاكرة، والمستقبل
-D1 (نفس نمط ملاحظة قاطع الدائرة "Future: persist openedAt in D1").
-المهام خلف واجهة `TaskStore` بالنمط نفسه.
+التخزين خلف واجهة `ConsentStore`؛ التنفيذ في الذاكرة على الخادم
+(`server/agent/consent.ts`)، وفوق D1 على الـ Worker
+(`cloudflare/agent/stores.ts`). المهام خلف واجهة `TaskStore` بالنمط نفسه.
+وحدات `server/agent/` قابلة للنقل كما هي — تستخدم `fetch` و`zod` فقط،
+بلا أي استيراد `node:` وبلا أي استيراد قيمي من `server/_core` (مخطط
+النموذج المُدار معزول في `server/agent/managed-planner.ts` الخاص
+بالخادم، فلا يصل `process.env` إلى حزمة الـ Worker أبدًا).
 
 ## الأدوات (`server/agent/tools.ts`)
 
@@ -97,49 +110,53 @@ D1 (نفس نمط ملاحظة قاطع الدائرة "Future: persist openedAt
 - `tests/agent.consent.test.ts` — الرفض الافتراضي، مرة واحدة، النطاق، السحب، الرفض، الانتهاء بعد 10 دقائق، عزل المستخدمين.
 - `tests/agent.tools.test.ts` — حراس SSRF (عناوين خاصة، مخططات، ترميز عددي، إعادة توجيه خبيثة، جسم ضخم، DNS خاص)، بوابة الموافقة، البحث عبر ويكيبيديا والمزود المكوّن، تحقق zod.
 - `tests/agent.runner.test.ts` — بحث ثم خلاصة، توقف على غياب الموافقة واستئناف بعدها، مسار الرفض، حد الخطوات، إصلاح الرد غير الصالح، أداة مجهولة، مهلة التخطيط، الإلغاء، بدء خلفي.
+- `tests/agent.worker-stores.test.ts` — مخازن D1 فوق SQLite حقيقي (`node:sqlite`
+  عبر `tests/helpers/sqlite-d1.ts`): صلاحية `schema.sql` نفسه، الموافقة (مرة
+  واحدة/النطاق/السحب/الرفض/الانتهاء/العزل)، حفظ المهام واسترجاعها،
+  المطالبة بخطوة، حد المعدل في D1.
+- `tests/agent.worker-stepwise.test.ts` — بدائية الخطوة الواحدة
+  (`maxIterations: 1`)، وتدفق `agent.tasks.*` كاملًا عبر المعالجات فوق D1:
+  خطوة في `run` وخطوة في كل `get` حتى الاكتمال، التوقف والاستئناف بعد
+  الموافقة، مسار الرفض دون جلب، حد الخطوات، الإلغاء، حد 5 تشغيلات في
+  الدقيقة، إدارة الموافقات.
 
-## ربط Worker الإنتاج — خطوة لاحقة
+## ربط Worker الإنتاج — منفذ (فرع `agent/worker-wiring`)
 
-الإنتاج هو Cloudflare Worker (`cloudflare/worker.ts`) وليس حزمة الخادم،
-لذا تحتاج هذه الخطوات قبل أن تصل الميزة إلى `flsko-api.flsko.workers.dev`:
+الإنتاج هو Cloudflare Worker (`cloudflare/worker.ts`)، والربط مكتمل:
 
-1. **نقل الوحدات:** `server/agent/` قابلة للنقل كما هي — تستخدم `fetch`
-   و`zod` فقط، بلا أي استيراد `node:` — ضعها تحت `cloudflare/agent/`
-   أو استوردها من `server/agent/` في بناء الـ Worker.
-2. **جداول D1** (استبدال تنفيذي الذاكرة):
-   ```sql
-   CREATE TABLE IF NOT EXISTS agent_tasks (
-     id TEXT PRIMARY KEY, user_id TEXT NOT NULL, task TEXT NOT NULL,
-     mode TEXT NOT NULL DEFAULT 'natural', status TEXT NOT NULL,
-     steps TEXT NOT NULL DEFAULT '[]', result TEXT, error TEXT,
-     pending_consent_id TEXT, pending_tool TEXT,
-     messages TEXT NOT NULL DEFAULT '[]',
-     created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
-   );
-   CREATE TABLE IF NOT EXISTS agent_consents (
-     id TEXT PRIMARY KEY, user_id TEXT NOT NULL, task_id TEXT NOT NULL,
-     url TEXT NOT NULL, host TEXT NOT NULL, scope TEXT,
-     status TEXT NOT NULL, created_at INTEGER NOT NULL,
-     expires_at INTEGER NOT NULL, decided_at INTEGER
-   );
-   CREATE TABLE IF NOT EXISTS agent_domain_grants (
-     user_id TEXT NOT NULL, host TEXT NOT NULL,
-     created_at INTEGER NOT NULL, PRIMARY KEY (user_id, host)
-   );
-   ```
-   ونفّذ `ConsentStore` و`TaskStore` فوق `env.DB` بهذه الجداول.
-3. **مسارات tRPC في `worker.ts`:** أضف فروعًا بجوار `agent.chat`
-   للمسارات `agent.tasks.run` و`agent.tasks.get` و`agent.tasks.approveConsent`
+1. **الوحدات المشتركة:** `server/agent/` تُستورد مباشرة من الـ Worker
+   (`cloudflare/agent/tasks.ts` ← `server/agent/runner.ts` وغيرها) دون نسخ،
+   لأنها بلا `node:` وبلا استيراد قيمي من `server/_core`. تحقّق الحزمة
+   بـ esbuild يثبت ذلك: صفر ظهور لـ `process.env` وصفر لـ `forge.manus.im`
+   في الحزمة.
+2. **جداول D1** في `cloudflare/schema.sql` ومكررة في `AGENT_TABLES_DDL`
+   في `cloudflare/agent/stores.ts` (تُنشأ كسولًا عند أول استخدام):
+   `agent_tasks` (تشمل `deadline_at` و`claim_token`)، `agent_consents`،
+   `agent_domain_grants`، `agent_rate_limits`. ونفّذ `ConsentStore`
+   و`TaskStore` فوق `env.DB` بهذه الجداول.
+3. **مسارات tRPC في `worker.ts`:** الفروع السبعة بجوار `agent.chat`:
+   `agent.tasks.run` و`agent.tasks.get` و`agent.tasks.approveConsent`
    و`agent.tasks.denyConsent` و`agent.tasks.cancel` و`agent.tasks.listConsents`
-   و`agent.tasks.revokeConsent`، بنفس التحقق من الجلسة وحدود المعدل.
-   مرّر `env.FLSKO_RESEARCH_PROVIDER_URL` و`env.FLSKO_RESEARCH_PROVIDER_KEY`
-   إلى سياق الأدوات.
-4. **التنفيذ التدريجي:** لا يستطيع الـ Worker الاحتفاظ بحلقة 120 ثانية
-   متزامنة داخل طلب واحد. نفّذ الحلقة خطوة بخطوة: كل استدعاء
-   `agent.tasks.get` يقدّم خطوة واحدة كحد أقصى (أو استخدم
-   Cloudflare Workflows/Queues لتشغيل الحلقة في الخلفية)، ويبقى العميل
-   يستطلع الحالة حتى `done` أو `failed` أو `needs_consent`.
-5. **إعادة النشر:** بعد النقل أعد نشر الـ Worker من مشروع Cloudflare
-   (`pnpm deploy:worker`)؛ دفع الكود إلى GitHub وحده لا يغيّر الإنتاج.
-6. **العميل:** شاشة مهمة تعرض الخطوات، وبطاقة موافقة عند `needs_consent`
-   (مرة واحدة / النطاق / رفض)، واستطلاع `get` حتى الاكتمال.
+   و`agent.tasks.revokeConsent`، بنفس التحقق من الجلسة وحدود المعدل
+   (تشغيل 5/دقيقة، استطلاع 30/دقيقة، موافقة 10/دقيقة، إلغاء 10/دقيقة،
+   إدارة موافقات 10/دقيقة — منفذة في D1 لأن ذاكرة الـ Worker لا تُشارك
+   بين العزلات). وتُمرَّر `env.FLSKO_RESEARCH_PROVIDER_URL` و
+   `env.FLSKO_RESEARCH_PROVIDER_KEY` إلى سياق الأدوات (أُضيفتا إلى `Env`
+   كاختياريتين).
+4. **التنفيذ التدريجي:** كل استدعاء `agent.tasks.run` أو `agent.tasks.get`
+   أو الموافقة/الرفض يقدّم خطوة واحدة كحد أقصى ويحفظ الحالة في D1، ويبقى
+   العميل يستطلع الحالة حتى `done` أو `failed` أو `needs_consent`.
+   اختلافان مقصودان عن الخادم: الموافقة/الرفض تستأنفان خطوة واحدة
+   متزامنة وتُرجعان الحالة الحقيقية بعدها، بدل حالة "running" التفاؤلية
+   التي يرجعها الخادم بينما يستأنف في الخلفية.
+5. **النشر:** بعد دمج الفرع:
+   - طبّق الترحيل: `wrangler d1 execute flsko-db --file=cloudflare/schema.sql`
+     (أو اعتمد على الإنشاء الكسول عند أول طلب — الجداول تُنشأ تلقائيًا).
+   - اضبط أسرار مزود البحث إن وُجدت:
+     `wrangler secret put FLSKO_RESEARCH_PROVIDER_URL` و
+     `wrangler secret put FLSKO_RESEARCH_PROVIDER_KEY`
+     (اختياريان؛ بدونهما يبحث `web_search` في ويكيبيديا العربية).
+   - أعد نشر الـ Worker: `pnpm deploy:worker`. دفع الكود إلى GitHub وحده
+     لا يغيّر الإنتاج.
+6. **العميل — ما زال مطلوبًا:** شاشة مهمة تعرض الخطوات، وبطاقة موافقة عند
+   `needs_consent` (مرة واحدة / النطاق / رفض)، واستطلاع `get` حتى الاكتمال.

@@ -10,7 +10,8 @@ import { deliverSuggestionEmail } from "./suggestions";
 import { transcribeAudio } from "./_core/voiceTranscription";
 import { FlskoEnv } from "./_core/flsko-env";
 import { consentStore } from "./agent/consent";
-import { cancelTask, resumeTask, startTask, taskStore, type AgentTask, type RunnerDeps } from "./agent/runner";
+import { createManagedPlanner } from "./agent/managed-planner";
+import { cancelTask, publicAgentTask, resumeTask, startTask, taskStore, type AgentTask, type RunnerDeps } from "./agent/runner";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { createHmac, timingSafeEqual } from "node:crypto";
@@ -25,6 +26,7 @@ const execFileAsync = promisify(execFile);
 
 /** Shared agent-task wiring: in-memory stores + tool config from FlskoEnv. */
 const agentTaskDeps: RunnerDeps = {
+  planner: createManagedPlanner(),
   consent: consentStore,
   tasks: taskStore,
   toolContext: {
@@ -32,12 +34,6 @@ const agentTaskDeps: RunnerDeps = {
     researchProviderKey: FlskoEnv.researchProviderKey,
   },
 };
-
-/** Task view returned to clients — internal LLM messages stay server-side. */
-function publicAgentTask(task: AgentTask) {
-  const { messages: _messages, pendingToolCall: _pendingToolCall, ...rest } = task;
-  return rest;
-}
 
 function developmentToken(userId: number, issuedAt: number) {
   const payload = `${userId}.${issuedAt}`;

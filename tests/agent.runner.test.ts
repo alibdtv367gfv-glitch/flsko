@@ -74,6 +74,7 @@ async function createRunningTask(deps: RunnerDeps) {
     ],
     createdAt: Date.now(),
     updatedAt: Date.now(),
+    deadlineAt: Date.now() + 120_000,
   });
 }
 

@@ -1,5 +1,14 @@
 import { providerHealthSnapshot, routeWithFallback } from "./neural-router";
 import {
+  agentTasksApproveConsent,
+  agentTasksCancel,
+  agentTasksDenyConsent,
+  agentTasksGet,
+  agentTasksListConsents,
+  agentTasksRevokeConsent,
+  agentTasksRun,
+} from "./agent/tasks";
+import {
   brainDirectAnswer,
   buildBrainSystemPrompt,
   buildTutorSessionPrompt,
@@ -35,6 +44,8 @@ export interface Env {
   FLSKO_OPENROUTER_MODEL?: string;
   FLSKO_GEMINI_API_KEY?: string;
   FLSKO_GEMINI_MODEL?: string;
+  FLSKO_RESEARCH_PROVIDER_URL?: string;
+  FLSKO_RESEARCH_PROVIDER_KEY?: string;
   FLSKO_TUTOR_SECRET?: string;
   FLSKO_MAIL_FROM?: string;
   RESEND_API_KEY?: string;
@@ -1701,6 +1712,30 @@ export default {
           const mode = value.mode === "pro-max" ? "برو ماكس" : value.mode === "pro" ? "برو" : "طبيعي وسريع";
           const conversationId = typeof value.conversationId === "number" ? value.conversationId : undefined;
           return trpcResult(await runChat(message, mode, user, env, { conversationId }), origin);
+        }
+        // Agent tasks: multi-step execution with consent-gated browsing.
+        // Stepwise — each request advances at most one step; the client
+        // polls agent.tasks.get until done / failed / needs_consent.
+        if (path === "agent.tasks.run") {
+          return trpcResult(await agentTasksRun(env, Number(user.id), (input || {}) as { message?: unknown; mode?: unknown }), origin);
+        }
+        if (path === "agent.tasks.get") {
+          return trpcResult(await agentTasksGet(env, Number(user.id), (input || {}) as { taskId?: unknown }), origin);
+        }
+        if (path === "agent.tasks.approveConsent") {
+          return trpcResult(await agentTasksApproveConsent(env, Number(user.id), (input || {}) as { taskId?: unknown; requestId?: unknown; scope?: unknown }), origin);
+        }
+        if (path === "agent.tasks.denyConsent") {
+          return trpcResult(await agentTasksDenyConsent(env, Number(user.id), (input || {}) as { taskId?: unknown; requestId?: unknown }), origin);
+        }
+        if (path === "agent.tasks.cancel") {
+          return trpcResult(await agentTasksCancel(env, Number(user.id), (input || {}) as { taskId?: unknown }), origin);
+        }
+        if (path === "agent.tasks.listConsents") {
+          return trpcResult(await agentTasksListConsents(env, Number(user.id)), origin);
+        }
+        if (path === "agent.tasks.revokeConsent") {
+          return trpcResult(await agentTasksRevokeConsent(env, Number(user.id), (input || {}) as { host?: unknown }), origin);
         }
         if (path === "chat.list") {
           return trpcResult(await listConversations(env, user.id), origin);

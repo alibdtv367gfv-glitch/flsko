@@ -18,7 +18,7 @@
  */
 
 import { z } from "zod";
-import { invokeLLM, type Message } from "../_core/llm";
+import type { Message } from "../_core/llm";
 import { withCircuitBreaker } from "../circuit-breaker";
 import {
   ConsentRequiredError,
@@ -57,6 +57,12 @@ export type AgentTask = {
   messages: Message[];
   createdAt: number;
   updatedAt: number;
+  /**
+   * Wall-clock deadline for the whole task (createdAt + overall timeout,
+   * refreshed on resume). Persisted so stepwise execution (Worker) enforces
+   * the same budget across requests instead of resetting it per poll.
+   */
+  deadlineAt: number;
 };
 
 export interface TaskStore {
@@ -117,24 +123,10 @@ export type RunnerDeps = {
   now?: () => number;
 };
 
-function extractText(value: unknown): string {
-  if (typeof value === "string") return value;
-  if (Array.isArray(value)) {
-    return value.map((part) => (typeof part === "string" ? part : (part as { text?: string }).text || "")).join(" ").trim();
-  }
-  return "";
-}
-
-/** Default planner: managed LLM behind the circuit breaker, JSON mode. */
-export function createManagedPlanner(): Planner {
-  return async (messages) => {
-    const result = await withCircuitBreaker("managed-fallback", () =>
-      invokeLLM({ messages, responseFormat: { type: "json_object" }, maxTokens: 800 }),
-    );
-    const text = extractText(result.choices?.[0]?.message?.content);
-    if (!text) throw new Error("النموذج لم يرد بنص");
-    return text;
-  };
+/** Task view returned to clients — internal LLM messages stay server-side. */
+export function publicAgentTask(task: AgentTask): Omit<AgentTask, "messages" | "pendingToolCall"> {
+  const { messages: _messages, pendingToolCall: _pendingToolCall, ...rest } = task;
+  return rest;
 }
 
 function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
@@ -301,17 +293,31 @@ async function executeStep(
   }
 }
 
-/** The loop body: plans steps until done, failed, cancelled, or paused. */
-async function continueLoop(deps: RunnerDeps, task: AgentTask): Promise<AgentTask> {
+/**
+ * The loop body: plans steps until done, failed, cancelled, or paused.
+ * `maxIterations` caps how many steps one call performs — the Worker
+ * passes 1 (one step per request, state persisted in D1 between polls);
+ * the server leaves it uncapped and runs the whole loop.
+ */
+async function continueLoop(deps: RunnerDeps, task: AgentTask, opts?: { maxIterations?: number }): Promise<AgentTask> {
   const now = deps.now ?? Date.now;
-  const startedAt = now();
   const maxSteps = deps.maxSteps ?? MAX_STEPS;
   const overallTimeoutMs = deps.overallTimeoutMs ?? OVERALL_TIMEOUT_MS;
   const stepTimeoutMs = deps.stepTimeoutMs ?? STEP_TIMEOUT_MS;
-  const planner = deps.planner ?? createManagedPlanner();
+  const planner = deps.planner;
+  if (!planner) {
+    await deps.tasks.save(failTask(task, "لم يُهيأ مخطط للنموذج لهذه المهمة", now()));
+    return task;
+  }
+  // Persisted deadline (set at creation, refreshed on resume). Falls back
+  // to createdAt + budget for tasks built before deadlineAt existed.
+  const deadlineAt = task.deadlineAt ?? task.createdAt + overallTimeoutMs;
+  const maxIterations = opts?.maxIterations ?? Number.POSITIVE_INFINITY;
+  let iterations = 0;
 
-  while (task.status === "running") {
-    if (now() - startedAt > overallTimeoutMs) {
+  while (task.status === "running" && iterations < maxIterations) {
+    iterations += 1;
+    if (now() > deadlineAt) {
       await deps.tasks.save(failTask(task, "تجاوزت المهمة الحد الزمني الإجمالي (120 ثانية).", now()));
       return task;
     }
@@ -378,15 +384,14 @@ export type StartTaskInput = {
   profile?: { displayName?: string | null; governorate?: string | null };
 };
 
-/**
- * Creates a task and starts the loop in the background. Returns immediately
- * with the created task (status "running"); poll with getTask / the
- * agent.tasks.get procedure for progress.
- */
-export async function startTask(deps: RunnerDeps, input: StartTaskInput): Promise<AgentTask> {
+/** Builds a fresh task record (shared by the server background start and the Worker stepwise start). */
+export function buildTask(
+  deps: Pick<RunnerDeps, "now" | "overallTimeoutMs">,
+  input: StartTaskInput,
+): AgentTask {
   const now = deps.now ?? Date.now;
   const createdAt = now();
-  const task: AgentTask = {
+  return {
     id: newTaskId(),
     userId: input.userId,
     task: input.task,
@@ -403,7 +408,17 @@ export async function startTask(deps: RunnerDeps, input: StartTaskInput): Promis
     ],
     createdAt,
     updatedAt: createdAt,
+    deadlineAt: createdAt + (deps.overallTimeoutMs ?? OVERALL_TIMEOUT_MS),
   };
+}
+
+/**
+ * Creates a task and starts the loop in the background. Returns immediately
+ * with the created task (status "running"); poll with getTask / the
+ * agent.tasks.get procedure for progress.
+ */
+export async function startTask(deps: RunnerDeps, input: StartTaskInput): Promise<AgentTask> {
+  const task = buildTask(deps, input);
   await deps.tasks.create(task);
   void continueLoop(deps, task).catch(async (error: unknown) => {
     const current = await deps.tasks.get(task.userId, task.id);
@@ -417,12 +432,16 @@ export async function startTask(deps: RunnerDeps, input: StartTaskInput): Promis
   return task;
 }
 
-/** Awaitable loop entry point (used by tests and resume). */
-export async function runAgentLoop(deps: RunnerDeps, userId: number, taskId: string): Promise<AgentTask> {
+/**
+ * Awaitable loop entry point (used by tests and resume). With
+ * `opts.maxIterations` set, advances at most that many steps — the
+ * Worker passes 1 per request.
+ */
+export async function runAgentLoop(deps: RunnerDeps, userId: number, taskId: string, opts?: { maxIterations?: number }): Promise<AgentTask> {
   const task = await deps.tasks.get(userId, taskId);
   if (!task) throw new Error("المهمة غير موجودة");
   if (task.status !== "running") return task;
-  return continueLoop(deps, task);
+  return continueLoop(deps, task, opts);
 }
 
 /**
@@ -430,7 +449,7 @@ export async function runAgentLoop(deps: RunnerDeps, userId: number, taskId: str
  * Approval re-runs the pending tool call, then the loop continues.
  * Denial tells the model the page is unavailable, then the loop continues.
  */
-export async function resumeTask(deps: RunnerDeps, userId: number, taskId: string): Promise<AgentTask> {
+export async function resumeTask(deps: RunnerDeps, userId: number, taskId: string, opts?: { maxIterations?: number }): Promise<AgentTask> {
   const now = deps.now ?? Date.now;
   const task = await deps.tasks.get(userId, taskId);
   if (!task) throw new Error("المهمة غير موجودة");
@@ -459,6 +478,8 @@ export async function resumeTask(deps: RunnerDeps, userId: number, taskId: strin
   task.pendingToolCall = null;
   task.status = "running";
   task.updatedAt = now();
+  // Fresh overall budget from the resume, like the synchronous loop had.
+  task.deadlineAt = now() + (deps.overallTimeoutMs ?? OVERALL_TIMEOUT_MS);
   await deps.tasks.save(task);
   if (request.status === "denied") {
     task.messages.push({
@@ -466,7 +487,7 @@ export async function resumeTask(deps: RunnerDeps, userId: number, taskId: strin
       content: `رفض المستخدم تصفح ${request.url}. لا تحاول جلبه مجددًا؛ تابع بدون هذه الصفحة أو أنهِ المهمة بخلاصة صريحة.`,
     });
     await deps.tasks.save(task);
-    return continueLoop(deps, task);
+    return continueLoop(deps, task, opts);
   }
   // Approved (once or domain): run the pending tool call, then continue.
   const outcome = await executeStep(deps, task, pendingCall.tool, pendingCall.args, now);
@@ -474,7 +495,7 @@ export async function resumeTask(deps: RunnerDeps, userId: number, taskId: strin
   task.updatedAt = now();
   await deps.tasks.save(task);
   if (task.status !== "running") return task;
-  return continueLoop(deps, task);
+  return continueLoop(deps, task, opts);
 }
 
 export async function cancelTask(deps: RunnerDeps, userId: number, taskId: string): Promise<AgentTask> {
