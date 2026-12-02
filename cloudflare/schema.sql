@@ -98,3 +98,51 @@ CREATE TABLE IF NOT EXISTS password_reset_tokens (
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS password_reset_email_idx ON password_reset_tokens(email, expires_at);
+
+-- Agent tasks + consent-gated browsing (Phase 6). Mirrored in
+-- cloudflare/agent/stores.ts (AGENT_TABLES_DDL, created lazily) — keep in sync.
+CREATE TABLE IF NOT EXISTS agent_tasks (
+  id TEXT PRIMARY KEY,
+  user_id INTEGER NOT NULL,
+  task TEXT NOT NULL,
+  mode TEXT NOT NULL DEFAULT 'natural',
+  status TEXT NOT NULL,
+  steps TEXT NOT NULL DEFAULT '[]',
+  result TEXT,
+  error TEXT,
+  pending_consent TEXT,
+  pending_tool_call TEXT,
+  messages TEXT NOT NULL DEFAULT '[]',
+  deadline_at INTEGER NOT NULL,
+  claim_token TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS agent_tasks_user_idx ON agent_tasks(user_id, created_at);
+CREATE TABLE IF NOT EXISTS agent_consents (
+  id TEXT PRIMARY KEY,
+  user_id INTEGER NOT NULL,
+  task_id TEXT NOT NULL,
+  url TEXT NOT NULL,
+  host TEXT NOT NULL,
+  scope TEXT,
+  status TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  decided_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS agent_consents_user_idx ON agent_consents(user_id, created_at);
+CREATE INDEX IF NOT EXISTS agent_consents_task_idx ON agent_consents(task_id, created_at);
+CREATE TABLE IF NOT EXISTS agent_domain_grants (
+  user_id INTEGER NOT NULL,
+  host TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (user_id, host)
+);
+CREATE TABLE IF NOT EXISTS agent_rate_limits (
+  user_id INTEGER NOT NULL,
+  scope TEXT NOT NULL,
+  hits INTEGER NOT NULL DEFAULT 0,
+  reset_at INTEGER NOT NULL,
+  PRIMARY KEY (user_id, scope)
+);

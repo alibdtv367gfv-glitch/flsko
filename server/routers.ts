@@ -8,6 +8,10 @@ import { storagePut } from "./storage";
 import { assertRateLimit } from "./rate-limit";
 import { deliverSuggestionEmail } from "./suggestions";
 import { transcribeAudio } from "./_core/voiceTranscription";
+import { FlskoEnv } from "./_core/flsko-env";
+import { consentStore } from "./agent/consent";
+import { createManagedPlanner } from "./agent/managed-planner";
+import { cancelTask, publicAgentTask, resumeTask, startTask, taskStore, type AgentTask, type RunnerDeps } from "./agent/runner";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { createHmac, timingSafeEqual } from "node:crypto";
@@ -19,6 +23,17 @@ const protectedProjectFiles = new Set([".env", ".env.local", ".env.production"])
 const ignoredProjectDirs = new Set(["node_modules", ".git", ".expo", "dist"]);
 const developmentCookieName = "flsko-dev-unlocked";
 const execFileAsync = promisify(execFile);
+
+/** Shared agent-task wiring: in-memory stores + tool config from FlskoEnv. */
+const agentTaskDeps: RunnerDeps = {
+  planner: createManagedPlanner(),
+  consent: consentStore,
+  tasks: taskStore,
+  toolContext: {
+    researchProviderUrl: FlskoEnv.researchProviderUrl,
+    researchProviderKey: FlskoEnv.researchProviderKey,
+  },
+};
 
 function developmentToken(userId: number, issuedAt: number) {
   const payload = `${userId}.${issuedAt}`;
@@ -229,6 +244,76 @@ export const appRouter = router({
           speechMessage: "يُقرأ الرد عبر صوت الجهاز",
         };
       }),
+
+    /** Agent tasks: multi-step execution with consent-gated web browsing. */
+    tasks: router({
+      run: protectedProcedure
+        .input(z.object({ message: z.string().trim().min(1).max(6000), mode: z.enum(["natural", "pro", "pro-max"]).default("natural") }))
+        .mutation(async ({ ctx, input }) => {
+          assertRateLimit(ctx.user.id, "agent-task", 5);
+          const memories = await db.listMemories(ctx.user.id);
+          const profile = await db.getUserProfile(ctx.user.id);
+          const task = await startTask(agentTaskDeps, {
+            userId: ctx.user.id,
+            task: input.message,
+            mode: input.mode,
+            memories: memories.filter((item: { consent: boolean; content: string }) => item.consent).map((item: { content: string }) => item.content),
+            profile: profile ? { displayName: profile.displayName, governorate: profile.governorate } : undefined,
+          });
+          return { taskId: task.id, status: task.status };
+        }),
+      get: protectedProcedure
+        .input(z.object({ taskId: z.string().min(1).max(128) }))
+        .query(async ({ ctx, input }) => {
+          assertRateLimit(ctx.user.id, "agent-task-get", 30);
+          const task = await taskStore.get(ctx.user.id, input.taskId);
+          if (!task) throw new Error("المهمة غير موجودة");
+          return publicAgentTask(task);
+        }),
+      approveConsent: protectedProcedure
+        .input(z.object({ taskId: z.string().min(1).max(128), requestId: z.string().min(1).max(128), scope: z.enum(["once", "domain"]) }))
+        .mutation(async ({ ctx, input }) => {
+          assertRateLimit(ctx.user.id, "agent-task-consent", 10);
+          const task = await taskStore.get(ctx.user.id, input.taskId);
+          if (!task) throw new Error("المهمة غير موجودة");
+          if (input.scope === "once") await consentStore.approveOnce(ctx.user.id, input.requestId);
+          else await consentStore.approveDomain(ctx.user.id, input.requestId);
+          void resumeTask(agentTaskDeps, ctx.user.id, input.taskId).catch((error: unknown) =>
+            console.warn("[AgentTasks] resume after approval failed:", error instanceof Error ? error.message : error),
+          );
+          return { taskId: input.taskId, status: "running" as const, message: "تمت الموافقة، تستأنف المهمة." };
+        }),
+      denyConsent: protectedProcedure
+        .input(z.object({ taskId: z.string().min(1).max(128), requestId: z.string().min(1).max(128) }))
+        .mutation(async ({ ctx, input }) => {
+          assertRateLimit(ctx.user.id, "agent-task-consent", 10);
+          const task = await taskStore.get(ctx.user.id, input.taskId);
+          if (!task) throw new Error("المهمة غير موجودة");
+          await consentStore.deny(ctx.user.id, input.requestId);
+          void resumeTask(agentTaskDeps, ctx.user.id, input.taskId).catch((error: unknown) =>
+            console.warn("[AgentTasks] resume after denial failed:", error instanceof Error ? error.message : error),
+          );
+          return { taskId: input.taskId, status: "running" as const, message: "تم الرفض، تكمل المهمة دون هذه الصفحة." };
+        }),
+      cancel: protectedProcedure
+        .input(z.object({ taskId: z.string().min(1).max(128) }))
+        .mutation(async ({ ctx, input }) => {
+          assertRateLimit(ctx.user.id, "agent-task-cancel", 10);
+          const task = await cancelTask(agentTaskDeps, ctx.user.id, input.taskId);
+          return { taskId: task.id, status: task.status };
+        }),
+      listConsents: protectedProcedure.query(async ({ ctx }) => {
+        assertRateLimit(ctx.user.id, "agent-task-consents", 10);
+        return consentStore.listConsents(ctx.user.id);
+      }),
+      revokeConsent: protectedProcedure
+        .input(z.object({ host: z.string().trim().min(1).max(255) }))
+        .mutation(async ({ ctx, input }) => {
+          assertRateLimit(ctx.user.id, "agent-task-consents", 10);
+          await consentStore.revokeDomain(ctx.user.id, input.host);
+          return { revoked: input.host.toLowerCase() };
+        }),
+    }),
   }),
   voice: router({
     transcribe: protectedProcedure
